@@ -1,0 +1,176 @@
+name: Publish
+
+# Builds the docs site for the group repo's `staging` branch and every `iter-N` tag, and deploys them to this repo's
+# GitHub Pages under /staging/ and /iter-N/. The group repo is never written to: each build checks it out, lays this
+# repo's site/, scripts/ and frontend/src/tokens.css over the checkout, and runs the generators there.
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GROUP: MESW-LES-2627/les-project-group-8
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  refs:
+    runs-on: ubuntu-latest
+    outputs:
+      refs: ${{ steps.list.outputs.refs }}
+    steps:
+      - name: List staging and the iteration tags
+        id: list
+        run: |
+          refs=$(git ls-remote --tags --refs "https://github.com/$GROUP" 'iter-*' | sed 's#.*refs/tags/##' | sort -V |
+            jq -R . | jq -sc '["staging"] + .')
+          echo "refs=$refs" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: refs
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # an old tag the site cannot read must not stop the others
+      matrix:
+        ref: ${{ fromJSON(needs.refs.outputs.refs) }}
+    env:
+      REF: ${{ matrix.ref }}
+      # The board needs the project scope; a PAT also reads the group repo's artifacts. Falls back to github.token.
+      GH_TOKEN: ${{ secrets.PROJECT_TOKEN || github.token }}
+      PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: tool
+
+      - name: Checkout the group repo at ${{ matrix.ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GROUP }}
+          ref: ${{ matrix.ref }}
+          path: group
+
+      - name: Lay the site over the checkout
+        run: |
+          rm -rf group/site
+          cp -R tool/site group/site
+          mkdir -p group/scripts group/frontend/src
+          cp tool/scripts/* group/scripts/
+          cp tool/frontend/src/tokens.css group/frontend/src/tokens.css
+          # The burn-up and the snapshot window read the iteration tags.
+          git -C group fetch --depth 1 origin '+refs/tags/iter-*:refs/tags/iter-*'
+
+      - name: Test the generators
+        if: matrix.ref == 'staging'
+        working-directory: group
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Generate the views
+        working-directory: group
+        run: |
+          OUT=$RUNNER_TEMP/views
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          mkdir -p "$OUT"
+          sha=$(git rev-parse HEAD)
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # The group's own CI results for this tree, when its artifacts have not expired.
+          args=$(GITHUB_REPOSITORY=$GROUP scripts/junit-artifacts.sh "$(scripts/test-key.sh)" "$RUNNER_TEMP/junit" --passed) ||
+            { echo "::warning::Could not read the group's JUnit artifacts: the test pages show no result."; args=""; }
+          github=()
+          [ -n "$PROJECT_TOKEN" ] && github=(--github) && args+=" --github"
+          # shellcheck disable=SC2086 # args holds several words; RUNNER_TEMP has no spaces
+          GITHUB_REPOSITORY=$GROUP python3 scripts/traceability.py $args --json "$OUT/traceability.json" \
+            > "$RUNNER_TEMP/matrix.md"
+          cat "$RUNNER_TEMP/matrix.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/product_increment.py "$OUT/traceability.json" "$OUT" --ref "$REF" --repo "$GROUP" "${github[@]}"
+          if [ -n "$PROJECT_TOKEN" ]; then
+            iteration=()
+            n=${REF#iter-}
+            [[ $REF == iter-* && -d docs/iterations/$n ]] && iteration=(--iteration "$n")
+            python3 scripts/iteration_backlog.py "$OUT/traceability.json" "$OUT" --repo "$GROUP" --ref "$REF" \
+              "${iteration[@]}"
+          fi
+          python3 scripts/publish_views.py "$OUT/traceability.json" "$OUT" \
+            --ref "$REF" --sha "$sha" --run-url "$run_url" --repo "$GROUP"
+          python3 scripts/iteration_panel.py "$OUT/iterations.json" --ref "$REF" --repo "$GROUP"
+
+      # A tag's snapshot is taken at its first build and kept: later builds copy it back from the live site.
+      - name: Snapshot GitHub
+        working-directory: group
+        run: |
+          live="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}/$REF/snapshot.json"
+          if [[ $REF == iter-* ]] && curl -sfL "$live" -o "$OUT/snapshot.json"; then
+            echo "Kept the snapshot frozen with $REF."
+          else
+            python3 scripts/github_snapshot.py "$OUT/snapshot.json" --ref "$REF" --repo "$GROUP" --sha "$SHA" ||
+              echo "::warning::No GitHub snapshot: the Repository health page shows it as a gap."
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.6.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: group/site/pnpm-lock.yaml
+
+      - name: Build the site
+        working-directory: group/site
+        env:
+          BASE_PATH: /${{ github.event.repository.name }}/${{ matrix.ref }}
+          SITE_REF: ${{ matrix.ref }}
+          SITE_REPO: ${{ env.GROUP }}
+        run: |
+          pnpm install --frozen-lockfile
+          # What the claim's relative links become permalinks to: the tag, or on staging the commit.
+          SITE_TARGET=$([[ $REF == iter-* ]] && echo "$REF" || echo "$SHA") SITE_VIEWS=$OUT pnpm build
+          cp -R build/. "$OUT/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-${{ matrix.ref }}
+          path: ${{ env.OUT }}
+
+  deploy:
+    needs: build
+    if: ${{ !cancelled() }} # deploy the refs that built
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: site-*
+          path: _site
+
+      - name: Add the version list and the root redirect
+        working-directory: _site
+        run: |
+          for d in site-*; do mv "$d" "${d#site-}"; done
+          ls -d staging iter-* 2> /dev/null | sort -V | jq -R . | jq -sc . > versions.json
+          echo '<!doctype html><meta http-equiv="refresh" content="0; url=staging/"><a href="staging/">Staging</a>' \
+            > index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
