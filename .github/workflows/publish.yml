@@ -47,6 +47,7 @@ jobs:
       # The board needs the project scope; a PAT also reads the group repo's artifacts. Falls back to github.token.
       GH_TOKEN: ${{ secrets.PROJECT_TOKEN || github.token }}
       PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+      ACTIONS_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v4
@@ -85,7 +86,8 @@ jobs:
           echo "SHA=$sha" >> "$GITHUB_ENV"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           # The group's own CI results for this tree, when its artifacts have not expired.
-          args=$(GITHUB_REPOSITORY=$GROUP scripts/junit-artifacts.sh "$(scripts/test-key.sh)" "$RUNNER_TEMP/junit" --passed) ||
+          # The PAT's read:project scope cannot download artifacts; this run's token can, the group repo being public.
+          args=$(GITHUB_REPOSITORY=$GROUP GH_TOKEN=$ACTIONS_TOKEN scripts/junit-artifacts.sh "$(scripts/test-key.sh)" "$RUNNER_TEMP/junit" --passed) ||
             { echo "::warning::Could not read the group's JUnit artifacts: the test pages show no result."; args=""; }
           github=()
           [ -n "$PROJECT_TOKEN" ] && github=(--github) && args+=" --github"
