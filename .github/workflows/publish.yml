@@ -36,6 +36,8 @@ jobs:
   build:
     needs: refs
     runs-on: ubuntu-latest
+    # iter-0 to iter-3 predate docs/stories and the site cannot build them; they are left out, not a failed run.
+    continue-on-error: ${{ matrix.ref != 'staging' }}
     strategy:
       fail-fast: false # an old tag the site cannot read must not stop the others
       matrix:
@@ -151,6 +153,7 @@ jobs:
     permissions:
       pages: write
       id-token: write
+      actions: read # deploy-pages reads the github-pages artifact's metadata
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
